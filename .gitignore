@@ -1,0 +1,7 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.sentinel/cache/
+.sentinel/audit/
+.DS_Store
