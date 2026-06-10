@@ -43,7 +43,11 @@ src/
 │   ├── glob.ts              # the glob matcher (POLICY.md §4 dialect)
 │   ├── evaluate.ts          # evaluate(policy, action, risk) → Decision  (pure)
 │   ├── lint.ts              # shadowing, unscoped-allow, … (POLICY.md §9)
-│   └── builtin/             # default.yaml, strict.yaml (copied to dist)
+│   └── builtin.ts           # default/strict policy YAML as exported string
+│                            #   constants (single-file bundling, no runtime
+│                            #   file resolution); examples/policies/*.yaml
+│                            #   are human-readable mirrors, kept identical
+│                            #   by a unit test
 ├── audit/
 │   ├── entry.ts             # canonical serialization + sha256 chaining
 │   ├── writer.ts            # locked append, rotation, overflow path
@@ -74,7 +78,12 @@ criterion 5 in SPEC.md (§8) falls out of this rule.
 
 ```
 stdin ─▶ adapters/claude-code.parsePayload     (zod, lenient to extra fields)
-      ─▶ adapters/claude-code.toAgentAction    (normalize: tool kind, command, paths)
+      ─▶ adapters/claude-code.toAgentAction    (normalize: tool KIND only — command,
+      │                                         file_path, url pass through verbatim;
+      │                                         ALL path extraction/normalization/scope
+      │                                         classification is owned by risk/paths.ts,
+      │                                         and cli/hook.ts copies RiskAssessment.paths
+      │                                         into the audit entry)
       ─▶ risk/analyze                          (pure; shell parse happens here)
       ─▶ policy/load                           (cached parse; see below)
       ─▶ policy/evaluate                       (pure)
@@ -109,7 +118,7 @@ happenstance):**
 {
   "seq": 1042,                    // monotonic across rotations
   "ts": "2026-06-10T14:02:38.115Z",
-  "event": "decision",            // decision | outcome | session
+  "event": "decision",            // decision | outcome | session | note
   "session": { "id": "…", "agent": "claude-code", "permissionMode": "auto" },
   "action": {                     // normalized AgentAction (redacted, truncated)
     "tool": "Bash",
@@ -135,12 +144,22 @@ recomputes every hash and link, and reports the first divergence with seq,
 file, and byte offset — plus continues to report total damage extent.
 
 **Concurrency:** appends are serialized with a lock directory
-(`.sentinel/audit/.lock`, `mkdir`-based — atomic on POSIX, no dep), 25 ms
-retry, 2 s timeout, stale-lock break at 10 s (with a `lock-broken` audit
-note). On timeout: the decision still returns; the entry goes to
-`audit.overflow.jsonl` un-chained, and `status`/`verify` surface the overflow
-count. Trade-off accepted: a gap in the chain is *visible*, which is the
-property we actually need (R4 is tamper-*evident*, not tamper-*proof*).
+(`.sentinel/audit/.lock`, `mkdir`-based — atomic on POSIX, no dep). Acquisition:
+retry `mkdir` every 25 ms with a total budget of **500 ms** (the hot path's
+overflow escape hatch makes a longer wait pointless). **Stale-lock break:** on
+each retry, if the lock directory's mtime is older than 10 s, remove it and
+take the lock (both timestamps come from the filesystem, so the comparison is
+clock-consistent); the next chained entry then carries a `note` event
+(`kind: "lock-broken"`) recording the break. On budget exhaustion: the
+decision still returns; the entry goes to `.sentinel/audit/overflow.jsonl`
+un-chained (redacted and truncated identically to chained entries, no
+`seq`/`prev`/`hash` — see `OverflowEntry` in types.ts), and `status`/`verify`
+surface the overflow count. Stated assumption: parallel tool batches mean
+pre/post hooks do contend; 25 ms × a handful of writers stays comfortably
+inside the budget, and the designed worst case is a visible overflow entry,
+never a lost record or a stalled decision. Trade-off accepted: a gap in the
+chain is *visible*, which is the property we actually need (R4 is
+tamper-*evident*, not tamper-*proof*).
 
 **Why not SQLite:** JSONL is greppable, diffable, streams without a driver,
 appends are crash-safe to the last complete line, and the chain provides the
@@ -203,6 +222,28 @@ committable — that's the point), and prints a "what just happened + try
   exit 2, distinct for scripting).
 - Audit failures never change a decision that was already computed; they
   change where the record lands (overflow) and what `status` reports.
+
+### 8.1 CLI contract (normative — WP6 implements, WP7 asserts)
+
+Shared flag grammars:
+- `--since <v>`: either `<N>(m|h|d)` (e.g. `30m`, `24h`, `7d`) or an ISO-8601
+  date/datetime. The CLI parses to a `Date` before calling the reader.
+- `--min-risk <level>`: one of `low|medium|high|critical`.
+- `--json`: machine output — for log/watch, one canonical `AuditEntry` JSON
+  object per line (exactly as stored, no wrapper array); for other commands,
+  a single JSON object documented per command.
+
+| Command | Args / flags | Stdout | Exit codes |
+|---------|--------------|--------|------------|
+| `hook <pre\|post\|session-start\|session-end>` | reads stdin | decision JSON (`pre`) or nothing | **always 0** (R2) |
+| `init` | `--local`, `--user`, `--policy <default\|strict>`, `--force`, `--dry-run` | summary lines; with `--dry-run`, the settings diff | 0 installed or already-installed; 1 error; 2 usage |
+| `uninstall` | `--local`, `--user`, `--dry-run` | what was (or would be) removed | 0 ok (incl. nothing-to-remove); 1 error; 2 usage |
+| `status` | `--json` | active policy name+hash, hook install state per settings file, log stats (entries, overflow count, last session), silent-install warning | 0; 1 error; 2 usage |
+| `log` | `--last <N>` (default 20), `--session <id>`, `--min-risk`, `--decision <allow\|deny\|ask>`, `--since`, `--event <kind>`, `--json` | formatted lines (or JSONL) | 0 (also when zero matches); 1 error; 2 usage |
+| `watch` | `--min-risk`, `--denied-only`, `--session <id>` | live formatted lines; one-line summary on Ctrl-C | 0 on SIGINT; 1 error; 2 usage |
+| `verify` | `--json` | report per ARCHITECTURE §4 | **0 chain intact; 1 tampering/damage found; 2 usage; 3 I/O error** (distinct so scripts can tell "bad chain" from "couldn't read") |
+| `test` | `<tool> [input]` + `--input <json>`, `--policy <file>`, `--json`. For Bash: `sentinel test Bash "rm -rf /"` (input = command string). For other tools: `--input` carries the tool_input JSON, e.g. `sentinel test Write --input '{"file_path":"~/.ssh/config","content":""}'` | risk assessment + matched rule + decision, human or JSON | **0 regardless of decision** (the decision is the output, not an error); 1 error; 2 usage |
+| `policy check [file]` | `--strict`, `--resolved`, `--json` | issues list; with `--resolved`, the flattened policy YAML | 0 valid (warnings allowed); 1 schema errors, or any warnings with `--strict`; 2 usage |
 
 ## 9. Testing strategy (R8)
 

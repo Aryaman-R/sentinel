@@ -118,11 +118,15 @@ writes outside the project root; work under ./ instead").
 - **R1 — Fast.** The pre-hook path (parse → analyze → evaluate → log → respond) must
   complete in **< 200 ms p95** on a warm machine, including Node startup. Sentinel
   runs on *every* tool call; latency is product.
-- **R2 — Fail-open is a policy choice, never an accident.** If Sentinel crashes,
-  cannot parse its input, or cannot acquire the log lock, the outcome is governed by
-  the policy's `on_error` setting (`ask` by default — surface to the human; `allow`
-  and `deny` available). A Sentinel bug must never silently approve, and must never
-  brick the agent in a way the user can't see and fix.
+- **R2 — Fail-open is a policy choice, never an accident.** If Sentinel fails
+  *before a decision is computed* (unparseable stdin, broken policy file, analyzer
+  crash), the outcome is governed by the policy's `on_error` setting (`ask` by
+  default — surface to the human; `allow` and `deny` available). Failures *after*
+  the decision (audit lock timeout, disk full) never alter the decision — they
+  reroute the record to the overflow file, visibly. The failure table in
+  [INTEGRATION-CLAUDE-CODE.md](INTEGRATION-CLAUDE-CODE.md) §4 is normative. A
+  Sentinel bug must never silently approve, and must never brick the agent in a
+  way the user can't see and fix.
 - **R3 — Unparseable means suspicious.** A shell command the parser cannot confidently
   analyze is classified `shell.unparseable` (medium floor), never silently passed as
   unknown-therefore-fine. Obfuscation (base64-into-shell, eval of computed strings,

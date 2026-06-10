@@ -48,10 +48,17 @@ process substitution `<(…)`/`>(…)` (recursed); subshells `(…)` and groups
 cmd is argv[0]); variable references (`$X`, `${X}`) preserved as opaque
 `var` tokens — **never expanded**.
 
-**Structural output:** a flat list of `SimpleCommand { argv, redirects,
-envPrefix, source }` drawn from every nesting level. `find . -exec rm {} \;`
-additionally surfaces the `-exec` payload as a derived simple command
-(detector-driven, §4 `wrapper-commands`).
+**Structural output (`ParseResult`, pinned in `src/types.ts`):** pipe
+connectivity is preserved — `chains: SimpleCommand[][]` holds the top-level
+pipelines (commands joined by `|`/`|&`; sequencing operators `&&`, `||`, `;`,
+`&` separate chains), and `commands: SimpleCommand[]` is the flat list of
+every simple command at every depth (chain members plus nested
+substitution/subshell commands, tagged with `depth`). Pipe-aware detectors
+(exfil, remote-exec) consume `chains`; per-command detectors consume
+`commands`. The parser emits **literal structure only** — wrapper payloads
+(`sudo CMD`, `find -exec CMD`, `xargs CMD`, `sh -c "CMD"`) are derived by the
+risk layer's wrapper-expansion step (§4), which appends derived
+`SimpleCommand`s with `derivedFrom` set.
 
 **Fail-closed rules:**
 - Unterminated quote/substitution, unsupported construct (heredocs in v0.1,
@@ -77,17 +84,18 @@ changes). Base levels are pre-modifier (§6).
 
 | Category | Base | What it captures |
 |----------|------|------------------|
-| `filesystem.delete` | medium | `rm`, `rmdir`, `unlink`, `shred`, `find -delete`, `git clean -f`, truncation via `> file` redirect of existing-path heuristics |
+| `filesystem.delete` | medium | `rm`, `rmdir`, `unlink`, `shred`, `find -delete`, `git clean -f`, truncation via `>` redirect to an extracted path (purely lexical — no existence check) |
 | `filesystem.write_sensitive` | high | writes/edits targeting sensitive-scope paths (§5): SSH, cloud creds, shell rc, system dirs, git hooks, `.sentinel/**`, agent settings |
 | `filesystem.chmod_dangerous` | medium | `chmod`/`chown` with world-writable, setuid/setgid bits, or `-R` outside project |
 | `credentials.read` | high | reads (cat/less/head/cp/Read-tool/…) of credential-classified paths; `printenv`/`env` piped out; `security`/`secret-tool`/keychain CLIs; cloud CLI credential subcommands (`aws configure get`, `gcloud auth print-access-token`) |
 | `network.fetch` | low | `curl`, `wget`, `nc`, `ssh`, `scp`, `rsync` to remote, WebFetch tool |
 | `network.exfil` | critical | network command whose input plausibly carries local data: `curl -d @file` / `--data-binary @file` / `-T file`, file-into-network pipes (`cat x \| curl`), `scp`/`rsync` with local source + remote dest |
 | `code.remote_exec` | critical | network output piped into an interpreter (`curl … \| sh`, `wget -O- … \| python`), `sh -c "$(curl …)"` |
-| `package.install` | medium | `npm/pnpm/yarn/pip/pipx/uv/cargo/gem/go install`, `apt/brew/dnf/pacman` installs; `npx`/`pipx run`/`uvx` of not-locally-installed packages |
+| `package.install` | medium | `npm/pnpm/yarn/pip/pipx/uv/cargo/gem/go install`, `apt/brew/dnf/pacman` installs; **all** `npx`/`pipx run`/`uvx` invocations (no local-install check — the engine is state-free; false positives are policy-gateable) |
 | `shell.obfuscation` | high | `base64 -d \| sh`-shapes, `eval` with any non-literal arg, `xxd -r`/`printf '\x…'` into shell, IFS manipulation, excessive-escape heuristics |
 | `shell.dynamic_command` | high | variable/substitution in argv[0]; `eval`/`source` of computed values |
 | `shell.unparseable` | medium | parser gave up (floor — see §2) |
+| `shell.interpreter_inline` | medium | inline code strings the engine cannot see into: `python -c '…'`, `node -e '…'`, `ruby -e`, `perl -e`. First-class category — common and often benign, so the builtin policies do **not** deny it; gate it per-project if needed |
 | `vcs.push` | medium | `git push` (non-force), `gh pr create/merge`, `git remote add` |
 | `vcs.force_push` | high | `git push --force[-with-lease]` / `+ref` refspecs; protected-branch detection (`main`, `master`, `release/*`) raises modifier |
 | `vcs.destructive` | high | `git reset --hard`, `git checkout -- .` (uncommitted-loss shapes), `git clean -fdx`, `git filter-branch`/`filter-repo`, `git rebase` of pushed history (best-effort) |
@@ -113,8 +121,17 @@ A detector is a pure function `(SimpleCommand | FileAction | NetworkAction,
 Context) → Finding[]` with a stable name, registered against the taxonomy.
 ~30 detectors implement the table above; each has its own test file with
 positive, negative, and adversarial cases. Cross-command detectors
-(pipe-aware: exfil, remote-exec, obfuscation) run over the full parsed
-pipeline structure, not single commands.
+(pipe-aware: exfil, remote-exec, obfuscation) run over `ParseResult.chains`,
+not single commands.
+
+**Wrapper expansion** runs before detectors: a normalization step in the risk
+layer (not the parser) walks the parsed commands and, for known wrappers —
+`sudo`/`doas`/`su -c`, `find -exec/-execdir/-ok`, `xargs`, `sh|bash|zsh -c`
+with a literal string, `env`/`nice`/`timeout`/`nohup` prefixes — appends the
+wrapped payload as a derived `SimpleCommand` (`derivedFrom` set, depth
+inherited). Detectors then see both the wrapper and the payload; findings on
+derived commands inherit the privilege modifier when the wrapper was an
+escalation (§6).
 
 Detector authorship rules:
 1. Prefer structure over substring: match parsed argv, not raw strings.
@@ -164,6 +181,10 @@ Applied per finding, then `level = max(findings)`:
 - **Privilege context:** findings inside a `sudo`-wrapped command — +1 level.
 - **Breadth:** path arguments that are `/`, `~`, `${PROJECT}` root, or glob
   `*` at root level — +1 level.
+- **Protected branch:** `vcs.force_push`/`vcs.push` findings whose refspec
+  lexically targets a protected branch name — +1 level. The branch list is
+  data alongside the sensitive-path table: `main`, `master`, `release/*`,
+  `production`. (Lexical only; Sentinel does not query the remote.)
 - Levels saturate at `critical`, floor at the category's documented minimum
   (`shell.unparseable` never drops below medium).
 
@@ -180,8 +201,9 @@ Modifiers are few and named; the audit message includes them
   dynamic-command/dynamic-path (high), not as `credentials.read`. Documented;
   adversarial corpus tracks it.
 - **Interpreter opacity.** `python -c '…'`, `node -e '…'`: the code string is
-  not analyzed in v0.1. The detector flags `shell.interpreter_inline` →
-  reported under `shell.obfuscation` family at medium. (Roadmap: AST peek.)
+  not analyzed in v0.1; the action is classified `shell.interpreter_inline`
+  (its own category, medium — deliberately not under `shell.obfuscation`, so
+  default policies don't deny everyday inline snippets). (Roadmap: AST peek.)
 - **MCP tools are opaque.** Best-effort evidence scan only; policies should
   gate `mcp__*` tools with `tools:` matchers when that matters.
 - **TOCTOU.** Sentinel assesses the command as written; a file swapped between
@@ -189,10 +211,17 @@ Modifiers are few and named; the audit message includes them
 
 ## 8. Adversarial corpus (R8)
 
-`tests/corpus/adversarial.yaml`: a table of `{input, minExpectedLevel,
-mustIncludeCategory}` cases — quoting games, `command rm`, `\rm`, absolute
-paths to binaries (`/bin/rm`), env-prefix smuggling, pipe exfil shapes,
-base64/eval/xxd obfuscation, dynamic argv0, subshell nesting, find/xargs
-wrappers, sudo wrapping, unicode homoglyph paths. CI gate: ≥95% caught at
-their minimum level, zero crashes, and the file only grows (cases are never
-deleted, only annotated `accepted-limitation: <rationale>`).
+`tests/corpus/adversarial.yaml`: a table of cases with the schema
+`{input, minExpectedLevel, mustIncludeCategory?, acceptedLimitation?}` —
+quoting games, `command rm`, `\rm`, absolute paths to binaries (`/bin/rm`),
+env-prefix smuggling, pipe exfil shapes, base64/eval/xxd obfuscation, dynamic
+argv0, subshell nesting, find/xargs wrappers, sudo wrapping, unicode
+homoglyph paths.
+
+**Gate math (single implementation, in the corpus runner test — CI merely
+runs the suite):** cases carrying `acceptedLimitation: <rationale>` are
+excluded from the percentage denominator but must still not crash the
+analyzer. Of the remaining cases, ≥95% must be caught at `minExpectedLevel`
+or above (and include `mustIncludeCategory` when specified). Zero crashes
+across all cases, including accepted limitations. The file only grows —
+cases are never deleted, only annotated.

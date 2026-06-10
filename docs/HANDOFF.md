@@ -40,15 +40,20 @@ Spec: RISK.md §3–§7. Depends on WP1 (import from `../shell/`).
 `analyze(action, ctx)` pure. Sensitive-path table as data. One detector file
 per family; registry in `detectors/index.ts`. Modifiers per §6 with messages.
 Also owns `tests/corpus/adversarial.yaml` + its runner test (≥40 cases to
-start, covering every family in §8's list).
+start, covering every family in §8's list; schema
+`{input, minExpectedLevel, mustIncludeCategory?, acceptedLimitation?}` —
+the gate math in §8 lives in YOUR runner test, nowhere else).
 
 ### WP3 — policy engine (`src/policy/`)
 Spec: POLICY.md (all). `glob.ts` implements the §4 dialect (own code, with
 spec table tests). `schema.ts` zod-validates; unknown keys error. `load.ts`
 resolution + extends flatten + content-hash cache under `.sentinel/cache/`.
 `evaluate.ts` pure, implements §6 exactly. `lint.ts` per §9 (shadowing may be
-conservative). `builtin/default.yaml` + `builtin/strict.yaml` per §8 —
-treat their content as product copy, write it carefully.
+conservative). `builtin.ts` exports the default/strict policy YAML as string
+constants — **transcribe the literal blocks in POLICY.md §8 verbatim** — and
+also write `examples/policies/default.yaml` + `examples/policies/strict.yaml`
+with identical content, plus a unit test asserting the mirrors match the
+constants byte-for-byte.
 
 ### WP4 — audit log (`src/audit/`)
 Spec: ARCHITECTURE.md §4. Canonical serializer (sorted keys) in `entry.ts`;
@@ -69,16 +74,28 @@ settings.json install/uninstall surgery (idempotent, surgical, `--dry-run`
 diff support). Fixtures in `tests/fixtures/payloads/`.
 
 ### WP6 — CLI + render (`src/cli/`, `src/render/`)
-Spec: SPEC.md §4, ARCHITECTURE.md §3 §6 §8, INTEGRATION-CLAUDE-CODE.md §4.
-Depends on WP1–WP5. commander wiring; `hook.ts` hot path + crash handler
-(the R2 table, exactly); `init/uninstall/status`; `log/watch/verify`;
-`test` (dry-run with pretty risk+rule explanation); `policy check`.
+Spec: SPEC.md §4, ARCHITECTURE.md §3 §6 §8 (**§8.1 CLI contract is
+normative** — flags, grammars, exit codes exactly as tabled),
+INTEGRATION-CLAUDE-CODE.md §4. Depends on WP1–WP5. commander wiring;
+`hook.ts` hot path + crash handler (the R2 table, exactly);
+`init/uninstall/status` (status includes the silent-install warning,
+INTEGRATION §1); `log/watch/verify`; `test`; `policy check`.
 `render/format.ts` single source of entry formatting for log/watch/test.
 
 ### WP7 — e2e + CI (`tests/e2e/`, `.github/workflows/ci.yml`)
 Spec: ARCHITECTURE.md §9. Runs the **built** artifact in temp dirs. Includes
-the fuzz set (garbage stdin ⇒ valid ask JSON, exit 0) and the latency smoke.
-CI: Node 20 + 22 matrix, typecheck → unit → build → e2e → corpus gate.
+the fuzz set (garbage stdin ⇒ valid ask JSON, exit 0), the latency smoke,
+and exit-code assertions per ARCHITECTURE §8.1. The corpus gate is just part
+of the unit suite (WP2 owns the math) — CI runs vitest, nothing more.
+CI: Node 20 + 22 matrix, typecheck → unit → build → e2e.
+
+## Release checklist (not a work package)
+
+Before any tagged release: re-verify the hook registration shape and payload
+field names against the pinned Claude Code version (INTEGRATION §1/§8), and
+run one real Claude Code session against a scratch install asserting a
+`session` + `decision` entry lands in the audit log (the silent-fail-open
+class of bug cannot be caught by fixture e2e).
 
 ## Order and parallelism
 

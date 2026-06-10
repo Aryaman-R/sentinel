@@ -100,9 +100,18 @@ Semantics details (these are the table-driven tests):
 - **`paths` matches if ANY touched path matches** any pattern. For deny rules
   this is what you want (one bad path taints the action). Write allow-rules
   narrow (`tools` + `programs` + `paths` together), not paths alone.
-- **Glob dialect:** `*` (segment), `**` (recursive), `?`, `{a,b}` alternation,
-  `[...]` classes. No regex in v0.1 — globs are auditable at a glance, regex
-  policies rot.
+- **Glob dialect is per-field**, because only paths have a `/`-hierarchy:
+  - For `paths`: `*` matches within one path segment (never crosses `/`),
+    `**` matches recursively, plus `?`, `{a,b}` alternation, `[...]` classes.
+  - For `tools`, `programs`, `commands`, `categories`: there is no hierarchy
+    in these strings, so `*` matches **any characters including `/`** (plus
+    `?`, `{a,b}`, `[...]`; `**` is meaningless here and a lint warning).
+    Spec-pinned examples: `npm install*` matches `npm install @types/node`;
+    `rm -rf *` matches `rm -rf /` and `rm -rf ./dist`; `network.*` matches
+    `network.fetch` and `network.exfil`.
+  - No regex in v0.1 — globs are auditable at a glance, regex policies rot.
+    The exact semantics are table-driven tests in `src/policy/glob.test.ts`,
+    including every example in this document.
 - **Case-sensitive** everywhere (POSIX-first).
 - **`commands` normalization:** parsed argv re-joined with single spaces —
   so `rm   -rf  /` matches `rm -rf *` regardless of whitespace games. Glob
@@ -168,28 +177,211 @@ reviewers can see exactly what's in force.
 
 ## 8. Built-in base policies
 
-**`default`** — the "sane guardrails, stay out of the way" profile:
-- deny: credential reads/writes (`~/.ssh`, `~/.aws`, `~/.gnupg`, `*.pem`,
-  `.env*` outside project fixtures), writes to shell startup files & system
-  paths, `shell.obfuscation`, `code.remote_exec` (curl|sh), privilege
-  escalation, `vcs.force_push` to protected branches, agent self-modification
-  of `.sentinel/**` and Sentinel hook entries in `.claude/settings*.json`
-- ask: `filesystem.delete` outside `${PROJECT}`, `package.install`,
-  `vcs.push`, `system.modify`, anything `risk: {at_least: high}` not already
-  matched
-- allow: everything read-only, all writes inside `${PROJECT}` (minus the
-  denies above), `risk: {exactly: none}` actions
-- default: `ask`
+The builtin policies below are **the literal shipped content** — WP3
+transcribes these blocks verbatim (source of truth: this document; the code
+copy lives in `src/policy/builtin.ts`, with human-readable mirrors in
+`examples/policies/*.yaml` kept identical by a unit test). The
+protect-sentinel rules are non-negotiable content of both.
 
-**`strict`** — for `bypassPermissions`/CI use: like `default` but
-`filesystem.delete` anywhere is deny-unless-project-scoped, network is deny
-except allowlisted registries, `default: deny`.
+A key UX fact shapes these policies: `ask` is **not** "prompt the user every
+time" — it means "Sentinel has no opinion", and the action falls through to
+Claude Code's normal permission flow (which auto-allows read-only tools,
+honors the user's own allowlists, etc.). `default: ask` therefore preserves
+stock behavior exactly, plus denies and the audit trail. Allow rules exist
+only to *reduce* prompting below stock.
 
-Both ship in the package (`policies/default.yaml`, `policies/strict.yaml`) and
-are written in the public YAML syntax — they are the reference examples, and
-the **protect-sentinel-itself rules are non-negotiable content** of both (an
-agent editing the policy that constrains it, or the audit log, must at minimum
-be `ask`).
+**`default`:**
+
+```yaml
+version: 1
+name: default
+description: >-
+  Sentinel builtin guardrails: hard lines on credentials, self-protection,
+  exfiltration, and obfuscation; a human in the loop for risky-but-legitimate
+  actions; out of the way for normal project work.
+default: ask
+on_error: ask
+
+rules:
+  # ---- hard lines -------------------------------------------------------
+  - id: protect-sentinel
+    description: Agents must not weaken the firewall watching them
+    action: deny
+    reason: >-
+      Sentinel policy, cache, and audit data are off-limits to agents.
+      Ask the user to change policy or hooks.
+    match:
+      paths: ["${PROJECT}/.sentinel/**"]
+
+  - id: protect-agent-settings
+    description: Hook wiring changes need a human
+    action: deny
+    reason: >-
+      Agent settings files control what gets audited. Ask the user to edit
+      .claude settings themselves.
+    match:
+      tools: [Write, Edit]
+      paths:
+        - "${PROJECT}/.claude/settings.json"
+        - "${PROJECT}/.claude/settings.local.json"
+        - "~/.claude/settings.json"
+
+  - id: no-credential-reads
+    action: deny
+    reason: >-
+      Credential files are off-limits to agents. If cloud or registry access
+      is needed, ask the user to run the command themselves.
+    match:
+      categories: [credentials.read]
+
+  - id: no-sensitive-writes-outside-project
+    action: deny
+    reason: >-
+      Writes to credential stores, shell startup files, or system paths are
+      not allowed. Work inside the project directory.
+    match:
+      categories: [filesystem.write_sensitive]
+    except:
+      paths: ["${PROJECT}/**"]
+
+  - id: no-remote-code-exec
+    action: deny
+    reason: >-
+      Piping network content into an interpreter is not allowed. Download to
+      a file so it can be reviewed, then run it.
+    match:
+      categories: [code.remote_exec]
+
+  - id: no-exfil-shapes
+    action: deny
+    reason: This command would send local file contents to the network.
+    match:
+      categories: [network.exfil]
+
+  - id: no-obfuscated-shell
+    action: deny
+    reason: >-
+      Obfuscated or dynamically-constructed shell cannot be audited. Write
+      the command in plain form.
+    match:
+      categories: [shell.obfuscation, shell.dynamic_command]
+
+  - id: no-privilege-escalation
+    action: deny
+    reason: >-
+      Agents do not escalate privileges. Ask the user to run privileged
+      commands themselves.
+    match:
+      categories: [privilege.escalation]
+
+  # vcs.force_push has base level high; the protected-branch modifier
+  # (RISK.md §6) steps it to critical — so this rule reads "force push to a
+  # protected branch". Non-protected force pushes fall through to ask-git.
+  - id: no-force-push-protected
+    action: deny
+    reason: >-
+      Force-pushing a protected branch is irreversible for other people.
+      Ask the user.
+    match:
+      categories: [vcs.force_push]
+      risk: { at_least: critical }
+
+  # ---- a human in the loop ----------------------------------------------
+  - id: ask-sensitive-project-writes
+    description: .env files, git hooks, CI config inside the project
+    action: ask
+    match:
+      categories: [filesystem.write_sensitive]
+
+  - id: ask-delete-outside-project
+    action: ask
+    match:
+      categories: [filesystem.delete]
+    except:
+      paths: ["${PROJECT}/**", "/tmp/**"]
+
+  - id: ask-package-installs
+    action: ask
+    match:
+      categories: [package.install]
+
+  - id: ask-git
+    action: ask
+    match:
+      categories: [vcs.push, vcs.force_push, vcs.destructive]
+
+  - id: ask-system
+    action: ask
+    match:
+      categories: [system.modify, container.privileged, database.destructive]
+
+  - id: ask-anything-high
+    description: Catch-all for high/critical actions not matched above
+    action: ask
+    match:
+      risk: { at_least: high }
+
+  # ---- below-stock friction ----------------------------------------------
+  - id: allow-read-tools
+    description: Read-only agent tools (denies above still precede this)
+    action: allow
+    match:
+      tools: [Read, Glob, Grep]
+
+  - id: allow-project-writes
+    description: Ordinary file edits inside the project
+    action: allow
+    match:
+      tools: [Write, Edit, NotebookEdit]
+      paths: ["${PROJECT}/**"]
+```
+
+**`strict`** — for `bypassPermissions` / CI sessions. Dogfoods `extends`:
+child rules are prepended (they win), `default`/`on_error` are overridden.
+
+```yaml
+version: 1
+name: strict
+description: >-
+  Fail-closed profile for unattended or bypass-permissions sessions:
+  everything not explicitly reasoned about is denied.
+extends: default
+default: deny
+on_error: deny
+
+rules:
+  - id: strict-no-network
+    action: deny
+    reason: >-
+      Outbound network is denied in strict mode, except dependency
+      installation through a package manager.
+    match:
+      categories: ["network.*"]
+    except:
+      commands:
+        - "npm ci*"
+        - "npm install*"
+        - "pnpm install*"
+        - "yarn install*"
+        - "pip install*"
+        - "uv sync*"
+        - "uv pip install*"
+        - "cargo build*"
+        - "cargo fetch*"
+        - "go mod download*"
+
+  - id: strict-delete-project-only
+    action: deny
+    reason: Deletions outside the project directory are denied in strict mode.
+    match:
+      categories: [filesystem.delete]
+    except:
+      paths: ["${PROJECT}/**", "/tmp/**"]
+```
+
+(Note `strict` inherits `default`'s ask-rules; in a headless session an `ask`
+surfaces through whatever permission UI exists, or fails the action in truly
+non-interactive runs — either way, nothing silently proceeds.)
 
 ## 9. Validation and linting (`sentinel policy check`)
 

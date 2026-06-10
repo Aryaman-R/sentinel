@@ -271,6 +271,23 @@ export interface PolicyLintIssue {
 
 export const GENESIS_HASH = 'sha256:genesis';
 
+/**
+ * Canonical on-disk layout, relative to the project root. Single source for
+ * every module and doc (ARCHITECTURE §4/§7, INTEGRATION §4/§5).
+ */
+export const SENTINEL_DIR = '.sentinel';
+export const POLICY_FILE = '.sentinel/policy.yaml';
+export const AUDIT_DIR = '.sentinel/audit';
+export const AUDIT_ACTIVE_FILE = '.sentinel/audit/audit.jsonl';
+export const AUDIT_OVERFLOW_FILE = '.sentinel/audit/overflow.jsonl';
+export const AUDIT_LOCK_DIR = '.sentinel/audit/.lock';
+export const CACHE_DIR = '.sentinel/cache';
+/** Cache filename pattern: `policy-<sha256hex>.json` under CACHE_DIR. */
+export const policyCacheFile = (hash: string): string => `${CACHE_DIR}/policy-${hash}.json`;
+
+/** Injected clock — pure modules never call Date.now() themselves (HANDOFF rule 6). */
+export type Clock = () => Date;
+
 export interface CompactFinding {
   category: string;
   detector: string;
@@ -290,7 +307,7 @@ export interface AuditAction {
   paths: Array<{ path: string; scope: PathScope }>;
 }
 
-export type AuditEventKind = 'decision' | 'outcome' | 'session';
+export type AuditEventKind = 'decision' | 'outcome' | 'session' | 'note';
 
 export interface AuditEntry {
   /** Monotonic across rotations, starting at 1. */
@@ -309,6 +326,8 @@ export interface AuditEntry {
   outcome?: ActionOutcome;
   /** session events */
   sessionEvent?: { kind: 'start' | 'end'; source?: string; endReason?: string; model?: string };
+  /** note events (writer-internal occurrences worth recording, e.g. "lock-broken") */
+  note?: { kind: string; detail: string };
   /** join key between decision and outcome entries, when the agent provides one */
   links?: { toolUseId?: string };
   /** hash of the previous entry, or GENESIS_HASH for seq 1. Spans file rotations. */
@@ -316,6 +335,13 @@ export interface AuditEntry {
   /** sha256:<hex> of canonicalJson(entry minus `hash`). */
   hash: string;
 }
+
+/**
+ * Entries that could not join the chain (lock budget exhausted, disk issues).
+ * Written to AUDIT_OVERFLOW_FILE — redacted and truncated identically to
+ * chained entries, but carrying no seq/prev/hash by definition.
+ */
+export type OverflowEntry = Omit<AuditEntry, 'seq' | 'prev' | 'hash'>;
 
 export interface LogFilter {
   last?: number;

@@ -17,7 +17,7 @@ committable) — and never touches hooks it didn't create:
       {
         "matcher": "*",
         "hooks": [
-          { "type": "command", "command": "sentinel", "args": ["hook", "pre"], "timeout": 10 }
+          { "type": "command", "command": "sentinel hook pre", "timeout": 10 }
         ]
       }
     ],
@@ -25,21 +25,21 @@ committable) — and never touches hooks it didn't create:
       {
         "matcher": "*",
         "hooks": [
-          { "type": "command", "command": "sentinel", "args": ["hook", "post"], "timeout": 10 }
+          { "type": "command", "command": "sentinel hook post", "timeout": 10 }
         ]
       }
     ],
     "SessionStart": [
       {
         "hooks": [
-          { "type": "command", "command": "sentinel", "args": ["hook", "session-start"], "timeout": 10 }
+          { "type": "command", "command": "sentinel hook session-start", "timeout": 10 }
         ]
       }
     ],
     "SessionEnd": [
       {
         "hooks": [
-          { "type": "command", "command": "sentinel", "args": ["hook", "session-end"], "timeout": 10 }
+          { "type": "command", "command": "sentinel hook session-end", "timeout": 10 }
         ]
       }
     ]
@@ -48,16 +48,25 @@ committable) — and never touches hooks it didn't create:
 ```
 
 Notes:
-- **Exec form** (`command` + `args` array) is used deliberately: no shell
-  tokenization, no injection surface, deduplication works on exact
-  `command`+`args` identity.
+- **Single-string `command` form is used deliberately.** Recent docs also
+  describe an exec form (`command` + `args: []`), but the string form is the
+  one every published Claude Code version understands. If `args` were silently
+  ignored by an older version, hooks would run bare `sentinel` — which prints
+  usage instead of a decision, and per §3 malformed output **silently allows**:
+  total, invisible fail-open. The string contains no user input, so the usual
+  shell-injection argument for exec form does not apply. Registration shape is
+  re-verified against the pinned Claude Code version on every release
+  (checklist in HANDOFF.md).
+- **Silent-install detection:** because a never-firing hook is indistinguishable
+  from a quiet session, `sentinel status` warns when hooks are registered but
+  the audit log has never recorded a `session` event.
 - `matcher: "*"` on tool events: Sentinel sees every tool; the policy decides
   what matters. Filtering at the matcher level would blind the audit log.
 - Explicit `timeout: 10` (seconds) — far below the 600 s default; a hung
   Sentinel must not hang the agent.
 - Identical hooks registered in multiple settings files are deduplicated by
-  Claude Code (command + args identity), so project + user installs don't
-  double-fire.
+  Claude Code (exact command-string identity), so project + user installs
+  don't double-fire.
 - `sentinel init --local` writes to `.claude/settings.local.json` instead
   (personal, gitignored). `--user` writes to `~/.claude/settings.json`.
 
@@ -158,7 +167,7 @@ try/catch:
 | Unparseable stdin / unknown payload shape | Decision = policy `on_error` (default `ask`), reason explains; best-effort audit entry with raw payload digest |
 | Policy file missing | Built-in default policy applies (and the response reason says so) |
 | Policy file invalid | Decision = `on_error` of the *built-in* policy (`ask`), reason names the parse error and file |
-| Audit log lock timeout / disk full | Decision still computed and returned; entry appended to `.sentinel/audit.overflow.jsonl` without chaining; `status`/`verify` surface the overflow |
+| Audit log lock timeout / disk full | Decision still computed and returned; entry appended to `.sentinel/audit/overflow.jsonl` (inside the gitignored audit dir) without chaining; `status`/`verify` surface the overflow |
 | Any uncaught exception | Crash handler emits `{permissionDecision: "<on_error>", permissionDecisionReason: "sentinel internal error: <class>"}` and exits 0 |
 
 The process **always** exits 0 with valid JSON for `pre`. For `post` /
@@ -170,8 +179,8 @@ Hooks for the same matcher group run sequentially; Sentinel is in the critical
 path of **every** tool call. Budget (SPEC R1): p95 < 200 ms total. Node startup
 is ~50–80 ms of that, so the work (parse → analyze → evaluate → append → print)
 gets < 100 ms. Implications: no dynamic imports in the hot path beyond what's
-needed; policy parse results cached to `.sentinel/cache/policy.<hash>.json`;
-no network, ever.
+needed; policy parse results cached to `.sentinel/cache/policy-<hash>.json`
+(path constants live in `src/types.ts`); no network, ever.
 
 ## 6. Install/uninstall mechanics
 
