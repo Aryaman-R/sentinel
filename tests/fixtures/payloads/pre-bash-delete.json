@@ -1,0 +1,9 @@
+{
+  "session_id": "sess_fixture_01",
+  "transcript_path": "/tmp/transcripts/sess_fixture_01.jsonl",
+  "cwd": "/home/dev/project",
+  "hook_event_name": "PreToolUse",
+  "permission_mode": "default",
+  "tool_name": "Bash",
+  "tool_input": { "command": "rm -rf ./dist" }
+}

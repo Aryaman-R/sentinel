@@ -1,0 +1,51 @@
+{
+  "name": "@aryaman-r/sentinel",
+  "version": "0.1.0",
+  "description": "A policy firewall and flight recorder for AI agent actions",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "sentinel": "dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "examples/policies",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run --exclude 'tests/e2e/**'",
+    "test:e2e": "npm run build && vitest run tests/e2e",
+    "test:all": "npm run typecheck && npm run test && npm run test:e2e"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Aryaman-R/sentinel.git"
+  },
+  "keywords": [
+    "ai-agents",
+    "security",
+    "policy",
+    "audit",
+    "claude-code",
+    "hooks",
+    "firewall"
+  ],
+  "dependencies": {
+    "commander": "^15.0.0",
+    "picocolors": "^1.1.1",
+    "yaml": "^2.9.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^25.9.2",
+    "tsup": "^8.5.1",
+    "typescript": "^6.0.3",
+    "vitest": "^4.1.8"
+  }
+}

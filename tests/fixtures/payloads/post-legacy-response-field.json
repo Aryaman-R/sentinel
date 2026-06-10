@@ -1,0 +1,10 @@
+{
+  "session_id": "sess_fixture_01",
+  "transcript_path": "/tmp/transcripts/sess_fixture_01.jsonl",
+  "cwd": "/home/dev/project",
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Bash",
+  "tool_input": { "command": "ls" },
+  "tool_response": "README.md src",
+  "tool_use_id": "toolu_fixture_002"
+}
